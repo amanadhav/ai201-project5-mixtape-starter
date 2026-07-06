@@ -170,3 +170,38 @@ update) and self-rating create none; the returned `Rating` and the update path a
 unchanged. Existing tests still pass (the only failure is the unrelated Issue #1).
 
 **Commit:** `fix: notify song sharer when their song is rated`
+
+### Issue #1 — My listening streak keeps resetting
+
+**How I reproduced it.** This bug is conditional on the day of week. I called
+`update_listening_streak` with a controlled Saturday datetime, then a Sunday
+datetime one day later. Saturday set the streak to 1 (expected); Sunday reset it
+back to 1 instead of incrementing to 2. As a control, Friday→Saturday correctly
+produced 2. The repo's own `tests/test_streaks.py::test_streak_increments_on_sunday`
+also fails against the original code, confirming the report.
+
+**How I found the root cause.** Traced `POST /songs/<id>/listen` → `streak_service.
+record_listening_event` → `update_listening_streak`. The date math (`today`,
+`last_date`, `days_since_last`) all looked correct. The branch that decides whether
+to increment was the only place day-of-week appeared:
+`elif days_since_last == 1 and today.weekday() != 6:`. I checked what
+`datetime.weekday()` returns — Monday is 0 and **Sunday is 6** — which made the
+extra `!= 6` condition immediately suspicious, since there is no rule that streaks
+shouldn't count on Sundays.
+
+**The root cause.** The increment branch required both that exactly one calendar day
+had passed *and* that today was not Sunday (`today.weekday() != 6`). Python's
+`datetime.weekday()` returns 6 for Sunday, so any listen on a Sunday failed that
+guard, fell through to the `else`, and reset the streak to 1 — even when the user
+had listened the day before. A user listening every day would see their streak
+wiped every Sunday. The `!= 6` clause had no legitimate purpose; it was the entire
+bug.
+
+**My fix and side-effect check.** Removed the `and today.weekday() != 6` clause so
+the branch is simply `elif days_since_last == 1:`. Verified both sides of the
+boundary: Saturday→Sunday→Monday now yields 3; a skipped day (Mon→Wed) still resets
+to 1; two listens on the same day stay at 1; and the first-ever listen still starts
+at 1. The previously-failing `test_streak_increments_on_sunday` now passes and the
+full suite is green (13 passed).
+
+**Commit:** `fix: remove Sunday guard so streak increments on consecutive days`
