@@ -1,5 +1,46 @@
 # Project 5: Mixtape Bug Hunt — Submission
 
+## AI Usage
+
+I used Kiro (an AI coding assistant) throughout, primarily for **navigation and
+verification** rather than for generating fixes. Specific uses:
+
+1. **Codebase orientation.** I had the AI read the `services/` and `routes/` files
+   and summarize each module's responsibility and the route→service call chains.
+   This produced the codebase map faster than reading cold, and I confirmed each
+   claim by reading the files myself (e.g., checking that `add_to_playlist` really
+   does call `create_notification` while `rate_song` does not).
+
+2. **Tracing Issue #3 (search duplicates).** This was the most valuable
+   collaboration. I initially expected the `outerjoin(song_tags)` to duplicate
+   multi-tag songs, but the live endpoint returned no duplicates. Rather than
+   trusting the surface behavior, I used the AI to help design a discriminating
+   experiment: run the query both ways — the legacy `db.session.query(...).all()`
+   the code uses, versus the SQLAlchemy 2.0 `select(...).scalars().all()` style.
+   That showed the 3-tag song returning once vs three times, revealing that the
+   duplication is real but currently masked by the legacy `Query` API's
+   identity-map deduplication. I verified this empirically before writing a word of
+   the RCA.
+
+3. **Clarifying `datetime.weekday()` for Issue #1.** Once I'd narrowed the streak
+   bug to the `today.weekday() != 6` guard, I confirmed the exact semantics
+   (Monday = 0, Sunday = 6) and reasoned through why that made Sundays reset. I
+   validated the diagnosis by running the function with real Saturday/Sunday/Monday
+   datetimes rather than taking the explanation on faith.
+
+**Where I had to course-correct the AI / verify myself:**
+- The AI's first instinct for Issue #3 was to "add `.distinct()`." I read the query
+  and realized the `song_tags` join is entirely unnecessary (the filter never uses
+  it and tags load via the relationship), so I **removed the join** instead — a
+  fix at the root cause rather than a mask over it. I confirmed the fix holds under
+  *both* query APIs.
+- For Issue #4, an AI suggestion would notify on every score change; I judged that
+  to be notification spam and restricted it to genuinely new ratings, mirroring
+  `add_to_playlist`'s existing "only if not already present" guard.
+- Every reproduction and side-effect check in this document was run against the
+  actual seeded database or the test suite; I did not rely on the AI's description
+  of behavior without executing it.
+
 ## Milestone 1: Codebase Map
 
 Mixtape is a Flask REST API for a social music app. It follows a clean three-layer
@@ -280,3 +321,41 @@ returns 2 rows instead of 4, confirming the fix holds regardless of query API ra
 than merely re-masking it. Full suite: 13 passed.
 
 **Commit:** `fix: drop song_tags join that duplicated multi-tag songs in search`
+
+---
+
+## Regression Test (stretch)
+
+`tests/test_notifications.py::test_rating_a_friends_song_notifies_the_sharer` is a
+regression test for **Issue #4**. It seeds a song shared by one user, has a second
+user rate it, and asserts the sharer receives exactly one `song_rated` notification.
+
+**Why it would have caught the bug:** against the original code — where `rate_song()`
+persisted the `Rating` but never called `create_notification()` — the sharer's
+notification list stays empty, so `assert len(notifs) == 1` fails with `0 == 1`. I
+verified this directly by checking out the pre-fix version of
+`services/notification_service.py` (commit `cefff7d`) and running the test: it failed
+as expected, then passed again once the fixed version was restored. The file also
+adds `test_rating_your_own_song_does_not_notify` and
+`test_updating_a_rating_does_not_re_notify` to lock in the guard behavior.
+
+The repo also already ships regression coverage that exercises two other fixes:
+`tests/test_playlists.py::test_playlist_returns_all_songs` (Issue #5) and
+`tests/test_streaks.py::test_streak_increments_on_sunday` (Issue #1) both fail
+against the buggy code and pass after the fixes.
+
+---
+
+## Commit History (`git log --oneline`, bugfix/mixtape)
+
+```
+0e294f1 test: add regression test for song-rated notification (Issue #4)
+b142a67 fix: drop song_tags join that duplicated multi-tag songs in search
+65bf38d fix: narrow listening-now window from 24h to 30m
+1990309 fix: remove Sunday guard so streak increments on consecutive days
+134bf90 fix: notify song sharer when their song is rated
+cefff7d fix: return all playlist songs instead of dropping the last position
+```
+
+One commit per bug fix (all five bugs), plus one commit for the regression test.
+Full test suite: **16 passed**.
