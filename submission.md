@@ -205,3 +205,37 @@ at 1. The previously-failing `test_streak_increments_on_sunday` now passes and t
 full suite is green (13 passed).
 
 **Commit:** `fix: remove Sunday guard so streak increments on consecutive days`
+
+### Issue #2 — Friends Listening Now shows people from yesterday (stretch)
+
+**How I reproduced it.** The feed dedupes to each friend's *most recent* listen, so
+with fresh seed data all friends showed sub-30-minute events and the bug hid. To
+surface it I put a friend (darius) into the exact reported state: I deleted his
+recent events and gave him a single listen 20 hours ago, then called
+`get_friends_listening_now(nova_id)`. Darius still appeared in the "now" feed at
+"20.0 hours ago" — i.e. a person from yesterday.
+
+**How I found the root cause.** Traced `GET /feed/<id>/listening-now` →
+`feed_service.get_friends_listening_now`. The dedup loop and ordering were fine; the
+only thing that decides "recent" is `cutoff = now - RECENT_THRESHOLD` combined with
+the `ListeningEvent.listened_at >= cutoff` filter. I jumped to the module constant
+and saw `RECENT_THRESHOLD = timedelta(hours=24)`. Comparing that against the seed
+data's own comments ("recent = within the past 30 minutes", "older = 1–14 days ago")
+confirmed the window was an order of magnitude too wide for a live "listening now"
+view.
+
+**The root cause.** `RECENT_THRESHOLD` was set to 24 hours. The query admits every
+event with `listened_at >= now - 24h`, so any friend active at any point in the last
+day qualifies as "listening now." A listen from 20 hours ago (yesterday) passes the
+filter, which is exactly the reported symptom.
+
+**My fix and side-effect check.** Changed `RECENT_THRESHOLD` to
+`timedelta(minutes=30)`, matching the "now" semantics the seed data assumes. After
+the fix, the 20-hours-ago friend disappears from listening-now while sub-30-minute
+friends remain. Critically, I checked `get_activity_feed()` in the same module: its
+docstring says it is deliberately *not* recency-filtered, and indeed it builds its
+own query with no reference to `RECENT_THRESHOLD` — so the older events (including
+darius') still appear there. The two feeds have independent windows, so narrowing
+the "now" threshold did not affect the activity feed.
+
+**Commit:** `fix: narrow listening-now window from 24h to 30m`
