@@ -136,3 +136,37 @@ Re-ran the full test suite: all playlist tests pass; no other code references th
 function's truncation behavior.
 
 **Commit:** `fix: return all playlist songs instead of dropping the last position`
+
+### Issue #4 — Notified when a friend adds my song to a playlist, but not when they rate it
+
+**How I reproduced it.** "Crown Heights Anthem" is shared by *simone*. I called
+`rate_song(nova_id, song_id, 5)` and then `get_notifications(simone_id)`. Simone's
+notification count stayed at 0 after nova rated her song. For contrast I confirmed
+the playlist path works: the seed data ships one `song_added_to_playlist`
+notification, and `add_to_playlist()` creates one on each new add.
+
+**How I found the root cause.** The hint said this was architectural, not a typo,
+so I compared the two interaction handlers in `notification_service.py`
+side-by-side. `add_to_playlist()` ends with an explicit `create_notification(...)`
+call guarded by `if song.shared_by != added_by_user_id`. `rate_song()` had the
+same shape (load song, load actor, mutate, commit) but simply stopped after
+`db.session.commit()` and returned — there was no `create_notification` call at
+all. That structural gap between two otherwise-parallel functions was the moment I
+was certain.
+
+**The root cause.** `rate_song()` persisted the `Rating` but never generated a
+notification for the song's original sharer. The notification feature was only ever
+wired into `add_to_playlist()`; the rating path was missing the entire notify step.
+It was an omission of behavior, not an incorrect line.
+
+**My fix and side-effect check.** After the commit, I added a `create_notification`
+call of type `song_rated` addressed to `song.shared_by`, mirroring
+`add_to_playlist()`. I added two guards: skip when the rater is the sharer
+(`song.shared_by != user_id`), and only notify on a genuinely *new* rating
+(`is_new_rating`) so editing a score doesn't spam the sharer — this mirrors
+`add_to_playlist`'s "only if not already present" guard. Verified: a new cross-user
+rating creates exactly one notification with a correct body; re-rating (score
+update) and self-rating create none; the returned `Rating` and the update path are
+unchanged. Existing tests still pass (the only failure is the unrelated Issue #1).
+
+**Commit:** `fix: notify song sharer when their song is rated`
