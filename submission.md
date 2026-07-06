@@ -1,0 +1,138 @@
+# Project 5: Mixtape Bug Hunt — Submission
+
+## Milestone 1: Codebase Map
+
+Mixtape is a Flask REST API for a social music app. It follows a clean three-layer
+architecture: **routes** (HTTP parsing/formatting) → **services** (business logic) →
+**models** (SQLAlchemy ORM / persistence). All business logic lives in `services/`;
+that is also where all five bugs live.
+
+### Main files and their roles
+
+| File | Responsibility |
+|------|----------------|
+| `app.py` | Flask application factory (`create_app`). Configures the SQLite DB, initializes the shared `db` (SQLAlchemy) object, registers the four blueprints under their URL prefixes (`/songs`, `/playlists`, `/users`, `/feed`), and calls `db.create_all()`. |
+| `models.py` | Defines all data entities and three association tables. Each model has a `to_dict()` used for JSON responses. |
+| `routes/songs.py` | Endpoints for song search (`GET /songs/search`), song detail (`GET /songs/<id>`), rating (`POST /songs/<id>/rate`), and recording a listen (`POST /songs/<id>/listen`). |
+| `routes/playlists.py` | Create a playlist, get its metadata, get its songs (`GET /playlists/<id>/songs`), and add a song (`POST /playlists/<id>/songs`). |
+| `routes/users.py` | User profile, streak (`GET /users/<id>/streak`), notifications list, and mark-as-read. |
+| `routes/feed.py` | "Friends Listening Now" (`GET /feed/<id>/listening-now`) and the general activity feed. |
+| `services/streak_service.py` | Records listening events and updates the consecutive-day listening streak. |
+| `services/feed_service.py` | Builds the "friends listening now" feed (recent, deduped by friend) and the activity feed. |
+| `services/search_service.py` | Song search by title/artist, joined to tags. |
+| `services/notification_service.py` | Creates/retrieves notifications; also owns `add_to_playlist` and `rate_song` (the interaction actions that should notify a song's sharer). |
+| `services/playlist_service.py` | Playlist creation and ordered song retrieval. |
+| `seed_data.py` | Drops and recreates the DB with 5 users (with friendships), 13 songs (0/1/3-tag variants), 3 playlists, listening events (recent + old), streaks, and one sample playlist-add notification. |
+
+### Data model (`models.py`)
+
+Six models plus three association tables:
+
+- **User** — has `listening_streak`, `last_listened_at`, and a self-referential
+  many-to-many `friends` relationship via the `friendships` table.
+- **Song** — shared by a user (`shared_by`), has `ratings`, `listening_events`,
+  and many-to-many `tags` via `song_tags`.
+- **Tag**, **Rating** (unique per user+song), **ListeningEvent**, **Playlist**,
+  **Notification**.
+- Association tables: `friendships` (symmetric, stored bidirectionally),
+  `song_tags`, and `playlist_entries`. `playlist_entries` is a join table with an
+  extra **`position`** column — songs in a playlist have an explicit ordering, not
+  just insertion order.
+
+### Data flow trace — user rates a song
+
+1. `POST /songs/<song_id>/rate` with JSON `{user_id, score}` hits `rate()` in
+   `routes/songs.py`, which parses the body and calls
+   `notification_service.rate_song(user_id, song_id, score)`.
+2. `rate_song()` validates the score (1–5), loads the `Song` and rating `User`,
+   then either updates an existing `Rating` (unique per user+song) or creates a
+   new one, and commits.
+3. It returns the `Rating`, which the route serializes with `to_dict()` and
+   returns as `201`.
+
+> Compare this to the *working* notification path: `add_to_playlist()` in the same
+> service, after appending the song, calls `create_notification(...)` to notify
+> `song.shared_by`. `rate_song()` has no equivalent call — this is the architectural
+> root cause of Issue #4.
+
+### Data flow trace — friends listening now
+
+1. `GET /feed/<user_id>/listening-now` → `feed.listening_now()` →
+   `feed_service.get_friends_listening_now(user_id)`.
+2. The service computes a `cutoff = now - RECENT_THRESHOLD`, collects the user's
+   `friend_ids`, and queries `ListeningEvent`s from those friends newer than the
+   cutoff, ordered most-recent-first.
+3. It walks the events, keeping only the first (most recent) event per friend, and
+   returns `{friend, song, listened_at}` dicts.
+
+### Patterns I noticed
+
+- **Thin routes, fat services.** Every route does only input parsing and JSON
+  formatting, then delegates to exactly one service function. All logic and DB
+  access is in `services/`. Bugs are therefore traced route → service.
+- **`to_dict()` everywhere.** Every model owns its serialization; routes never
+  build dicts by hand.
+- **UTC-aware timestamps** via `datetime.now(timezone.utc)`. The streak code even
+  defensively re-attaches `tzinfo` when reading `last_listened_at` back from SQLite
+  (which stores naive datetimes).
+- **`db.session.get(Model, id)`** is the standard single-row lookup; list queries
+  use `db.session.query(...)`.
+
+---
+
+## Issue triage (all five read)
+
+| # | Title | Service | Reproduces as-is? | Root cause (short) |
+|---|-------|---------|-------------------|--------------------|
+| 1 | Streak keeps resetting | `streak_service.py` | Yes (on Sundays) | `update_listening_streak` guards the increment with `today.weekday() != 6`, so a listen on Sunday resets the streak to 1 instead of incrementing. |
+| 2 | Listening Now shows people from yesterday | `feed_service.py` | Yes | `RECENT_THRESHOLD = 24 hours` — far too wide for "now", so events up to a day old appear. |
+| 3 | Same song shows up twice in search | `search_service.py` | **Latent** | The `outerjoin(song_tags)` fans out one row per tag. Currently masked because the legacy `Query.all()` API dedupes entities by identity; switching to the 2.0 `select().scalars().all()` style exposes triplicate rows for 3-tag songs. Verified empirically. |
+| 4 | Notified on playlist-add but not on rating | `notification_service.py` | Yes | `rate_song()` never calls `create_notification()`, unlike `add_to_playlist()`. Architectural omission, not a typo. |
+| 5 | Last song in a playlist never shows | `playlist_service.py` | Yes | `get_playlist_songs` returns `songs[:-1]`, slicing off the final song. |
+
+**Plan:** The three I'll fix first are the ones with the clearest user impact and
+unambiguous reproduction — **#5 (last song)**, **#4 (rating notifications)**, and
+**#1 (streak Sunday reset)**. As stretch, I'll also fix **#2 (feed threshold)** and
+**#3 (search duplicates)**, since I've already confirmed the root cause of #3 with a
+direct `select()` reproduction.
+
+### AI tool disclosure
+I used Kiro (AI assistant) to help read and trace the service/route call chains and
+to empirically confirm the Issue #3 reproduction (comparing legacy `Query.all()` vs
+`select().scalars().all()` behavior). All root-cause conclusions were verified by
+reading the code and running the app/DB directly.
+
+---
+
+## Milestone 3: Root Cause Analysis Entries
+
+### Issue #5 — The last song in a playlist never shows up
+
+**How I reproduced it.** Seed data gives every playlist 7 songs. I called the
+service directly against "Late Night Vibes" (`get_playlist_songs('7bc4be87-...')`)
+and it returned only 6 songs — `['Midnight Drive', 'Still Waters', 'First Light',
+'Block Party', 'Late Night Session', 'Golden Hour']`. "Free Throws" at position 7
+was missing. Same behavior on every playlist: exactly the highest-position song is
+absent. (This is the endpoint `GET /playlists/<id>/songs`.)
+
+**How I found the root cause.** Traced route → service: `routes/playlists.py`
+`get_songs()` delegates straight to `playlist_service.get_playlist_songs()`. The
+query itself is correct — it joins `playlist_entries`, filters by playlist, and
+orders ascending by `position`. The bug was in the very last line: the return
+statement sliced the ordered list with `songs[:-1]`. The docstring even claims
+"This function returns all songs in the playlist," which contradicted the slice —
+that mismatch is what made me certain this was the cause, not just a suspect.
+
+**The root cause.** `return [song.to_dict() for song in songs[:-1]]`. The `[:-1]`
+slice drops the last element of the list. Because the list is ordered ascending by
+`position`, "the last element" is always the highest-position (most recently
+ordered) song, so it was silently truncated from every response.
+
+**My fix and side-effect check.** Changed `songs[:-1]` to `songs`, returning the
+full ordered list. Verified all three playlists now return 7/7 songs in correct
+position order, and that the final song is present (`Lagos to London` for "Study
+Mode"). Checked the empty-playlist path — `[]` iterates safely, same as before.
+Re-ran the full test suite: all playlist tests pass; no other code references this
+function's truncation behavior.
+
+**Commit:** `fix: return all playlist songs instead of dropping the last position`
