@@ -5,6 +5,7 @@ A social music app where friends share songs, build collaborative playlists, and
 This is the starter repo for **Project 5: Mixtape Bug Hunt**. The app has five open issues in its tracker. Your job is to find, fix, and document at least three of them.
 
 ---
+<img width="914" height="170" alt="image" src="https://github.com/user-attachments/assets/1ccfbd5e-abb0-4f68-962a-907b7fbe7add" />
 
 ## App Structure
 
