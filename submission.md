@@ -239,3 +239,44 @@ darius') still appear there. The two feeds have independent windows, so narrowin
 the "now" threshold did not affect the activity feed.
 
 **Commit:** `fix: narrow listening-now window from 24h to 30m`
+
+### Issue #3 — The same song keeps showing up twice in search (stretch)
+
+**How I reproduced it.** This one is conditional on how the query is materialized.
+Searching "collective" (which matches a 1-tag song and a 3-tag song) returned 2 rows
+via the live endpoint, and "e" returned 12 with no duplicates — so it did *not*
+reproduce through the normal path. I dug into why: the service uses the legacy
+`db.session.query(Song)...all()` API, which deduplicates entities by identity. To
+prove the underlying defect was real, I ran the equivalent SQLAlchemy 2.0
+`select(Song).outerjoin(song_tags...)` and materialized it with
+`.scalars().all()` — the 3-tag song "Harlem Renaissance" came back **three times**.
+So the duplication is a genuine latent bug, currently masked only by the specific
+API in use.
+
+**How I found the root cause.** Traced `GET /songs/search` →
+`search_service.search_songs`. Read the query: it does
+`.outerjoin(song_tags, Song.id == song_tags.c.song_id)` and then filters on
+`title`/`artist`. I asked: what is that join *for*? The `filter` never references
+`song_tags`, and `Song.to_dict()` already pulls tags through the `Song.tags`
+relationship (`lazy="subquery"`). The join contributes nothing to the result set
+except extra rows — one per matching `song_tags` row. That's a classic join fan-out:
+a song with N tags produces N identical rows.
+
+**The root cause.** The `outerjoin(song_tags)` multiplies result rows by each song's
+tag count. Songs with 2+ tags therefore appear multiple times. It's invisible today
+only because the legacy `Query` result-collection deduplicates entities by primary
+key; the moment the code is migrated to the 2.0 `select()/scalars()` style (or if a
+`.distinct()` assumption is removed), every multi-tag song duplicates. The condition
+that triggers it is "the song has more than one tag" — which is exactly why the seed
+data includes dedicated 3-tag songs.
+
+**My fix and side-effect check.** Removed the `outerjoin(song_tags)` entirely (and
+the now-unused `Tag`/`song_tags` imports), since the join served no purpose. The
+filter still matches on title/artist and tags are still returned via the
+relationship. Verified: "collective" → 2 songs, "e" → 12 with zero duplicates, and
+"Crown Heights Anthem" still reports its 3 tags. I re-ran the *robustness* check that
+originally exposed the bug — an equivalent `select().scalars().all()` — and it now
+returns 2 rows instead of 4, confirming the fix holds regardless of query API rather
+than merely re-masking it. Full suite: 13 passed.
+
+**Commit:** `fix: drop song_tags join that duplicated multi-tag songs in search`
